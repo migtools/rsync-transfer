@@ -142,16 +142,35 @@ jobs:
           # review (CHANGES_REQUESTED/APPROVED) is CHANGES_REQUESTED on the
           # current head commit. COMMENTED reviews do not change a reviewer's
           # decision, and stale reviews on older commits do not block the digest.
+          #
+          # Reviews are fetched per-PR via the paginated REST endpoint rather
+          # than gh pr list's nested `reviews` field: that nested connection is
+          # not paginated by gh and caps at one page (~100), which could drop a
+          # PR's most recent decision review and misjudge eligibility.
           prs_json="$(gh pr list \
             --repo "${GITHUB_REPOSITORY}" \
             --state open \
             --label ready-for-review-notified \
-            --json number,title,url,author,isDraft,createdAt,headRefOid,reviews \
+            --json number,title,url,author,isDraft,createdAt,headRefOid \
             --limit 200)"
+
+          # Drop drafts before fetching reviews to avoid needless API calls.
+          prs_json="$(printf '%s' "$prs_json" | jq '[.[] | select(.isDraft == false)]')"
+
+          # Attach every review page for each PR, normalized to the shape the
+          # eligibility filter expects (.author.login/.state/.submittedAt/.commit.oid).
+          enriched="[]"
+          while IFS= read -r pr; do
+            pr_number="$(printf '%s' "$pr" | jq -r '.number')"
+            reviews="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${pr_number}/reviews" \
+              | jq '[.[] | {author: {login: .user.login}, state: .state, submittedAt: .submitted_at, commit: {oid: .commit_id}}]')"
+            enriched="$(jq -c --argjson pr "$pr" --argjson reviews "$reviews" \
+              '. + [$pr + {reviews: $reviews}]' <<<"$enriched")"
+          done < <(printf '%s' "$prs_json" | jq -c '.[]')
+          prs_json="$enriched"
 
           prs_json="$(printf '%s' "$prs_json" | jq '
             [.[]
-             | select(.isDraft == false)
              | . as $pr
              | select(
                  (($pr.reviews // [])

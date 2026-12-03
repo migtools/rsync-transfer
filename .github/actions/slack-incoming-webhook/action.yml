@@ -1,5 +1,5 @@
 name: slack-incoming-webhook
-description: POST {"Data":"..."} to a Slack Workflow trigger URL (hooks.slack.com/triggers/...)
+description: POST {"data":"..."} to a Slack Workflow trigger URL (hooks.slack.com/triggers/...)
 
 inputs:
   webhook-url:
