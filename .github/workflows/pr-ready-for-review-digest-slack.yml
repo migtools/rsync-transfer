@@ -146,26 +146,38 @@ jobs:
           # Reviews are fetched per-PR via the paginated REST endpoint rather
           # than gh pr list's nested `reviews` field: that nested connection is
           # not paginated by gh and caps at one page (~100), which could drop a
-          # PR's most recent decision review and misjudge eligibility.
+          # PR's most recent decision review and misjudge eligibility. The head
+          # OID is refreshed in the same loop iteration (and after the reviews)
+          # so the commit we compare reviews against comes from the same snapshot
+          # as the reviews, not the headRefOid from the earlier list call, which
+          # can be stale by the time the loop reaches a given PR.
           prs_json="$(gh pr list \
             --repo "${GITHUB_REPOSITORY}" \
             --state open \
             --label ready-for-review-notified \
-            --json number,title,url,author,isDraft,createdAt,headRefOid \
+            --json number,title,url,author,isDraft,createdAt \
             --limit 200)"
 
           # Drop drafts before fetching reviews to avoid needless API calls.
           prs_json="$(printf '%s' "$prs_json" | jq '[.[] | select(.isDraft == false)]')"
 
-          # Attach every review page for each PR, normalized to the shape the
-          # eligibility filter expects (.author.login/.state/.submittedAt/.commit.oid).
+          # Attach every review page for each PR plus a freshly fetched head OID,
+          # normalized to the shape the eligibility filter expects
+          # (.author.login/.state/.submittedAt/.commit.oid and .headRefOid).
+          # Fetch reviews first, then the head, so the head is at least as fresh
+          # as the reviews: a change request on the current head hides the PR.
           enriched="[]"
           while IFS= read -r pr; do
             pr_number="$(printf '%s' "$pr" | jq -r '.number')"
+            # gh --paginate can emit each page as a separate top-level array;
+            # `jq -s 'add // []'` slurps and concatenates every page into one
+            # array (and yields [] when there are no reviews) so the result is a
+            # single JSON value safe to pass via --argjson below.
             reviews="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${pr_number}/reviews" \
-              | jq '[.[] | {author: {login: .user.login}, state: .state, submittedAt: .submitted_at, commit: {oid: .commit_id}}]')"
-            enriched="$(jq -c --argjson pr "$pr" --argjson reviews "$reviews" \
-              '. + [$pr + {reviews: $reviews}]' <<<"$enriched")"
+              | jq -s 'add // [] | [.[] | {author: {login: .user.login}, state: .state, submittedAt: .submitted_at, commit: {oid: .commit_id}}]')"
+            head_oid="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${pr_number}" --jq '.head.sha')"
+            enriched="$(jq -c --argjson pr "$pr" --argjson reviews "$reviews" --arg head_oid "$head_oid" \
+              '. + [$pr + {reviews: $reviews, headRefOid: $head_oid}]' <<<"$enriched")"
           done < <(printf '%s' "$prs_json" | jq -c '.[]')
           prs_json="$enriched"
 
